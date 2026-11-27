@@ -4,6 +4,12 @@ A build profile describes the network destinations, mounts and environment a
 build needs.  The policy describes what the release platform allows.  The
 helpers here normalize a profile and decide whether it can be turned into an
 isolated container run.
+
+Every default is least-privilege: a missing network section means no network,
+a missing mounts section means no mounts, and a missing env section means no
+environment.  Policy allowlists are always honored; a policy that omits an
+allowlist falls back to the restrictive platform defaults, and an explicitly
+empty allowlist allows nothing.
 """
 
 from __future__ import annotations
@@ -33,6 +39,11 @@ CREDENTIAL_ENV_NAMES = (
 )
 
 
+def _policy(policy):
+    """Return policy when it is a mapping, else an empty mapping."""
+    return policy if isinstance(policy, dict) else {}
+
+
 def _normalize_path(value):
     """Return a canonical absolute POSIX path for a profile value."""
     text = str(value or "").strip().replace("\\", "/")
@@ -58,7 +69,11 @@ def _within(path, root):
 
 
 def parse_profile(profile):
-    """Normalize a build profile into network, mounts and env sections."""
+    """Normalize a build profile into network, mounts and env sections.
+
+    Missing sections normalize to the most restrictive value: no network,
+    no mounts and no environment.
+    """
     if profile is None:
         profile = {}
     if not isinstance(profile, dict):
@@ -66,7 +81,7 @@ def parse_profile(profile):
 
     raw_network = profile.get("network")
     if raw_network is None:
-        network = {"enabled": True, "hosts": ["*"]}
+        network = {"enabled": False, "hosts": []}
     elif isinstance(raw_network, bool):
         network = {"enabled": raw_network, "hosts": []}
     elif isinstance(raw_network, dict):
@@ -76,7 +91,7 @@ def parse_profile(profile):
             if text and text not in hosts:
                 hosts.append(text)
         network = {
-            "enabled": bool(raw_network.get("enabled", True)),
+            "enabled": bool(raw_network.get("enabled", False)),
             "hosts": hosts,
         }
     else:
@@ -84,7 +99,7 @@ def parse_profile(profile):
 
     raw_mounts = profile.get("mounts")
     if raw_mounts is None:
-        raw_mounts = [{"source": "/", "target": "/", "readonly": False}]
+        raw_mounts = []
     if not isinstance(raw_mounts, (list, tuple)):
         raise TypeError("mounts must be a sequence")
     mounts = []
@@ -108,21 +123,30 @@ def parse_profile(profile):
 
 
 def check_network(profile, policy):
-    """Return True when the profile network section is acceptable."""
+    """Return True when declared network access is fully allowlisted.
+
+    Every declared host must appear in the policy allowlist.  A profile
+    that declares no usable network access returns False: there is no
+    allowlisted destination to grant.
+    """
     parsed = parse_profile(profile)
     network = parsed["network"]
-    if not network["enabled"]:
-        return True
-    if not network["hosts"]:
+    if not network["enabled"] or not network["hosts"]:
         return False
-    allowlist = [str(host).strip().lower() for host in DEFAULT_NETWORK_ALLOWLIST]
-    return any(host in allowlist for host in network["hosts"])
+    allow = _policy(policy).get("network_allowlist")
+    if allow is None:
+        allow = DEFAULT_NETWORK_ALLOWLIST
+    allowlist = {str(host).strip().lower() for host in allow}
+    return all(host in allowlist for host in network["hosts"])
 
 
 def check_env(profile, policy):
     """Return True when every environment variable is allowlisted."""
     parsed = parse_profile(profile)
-    allowlist = {str(name) for name in DEFAULT_ENV_ALLOWLIST}
+    allow = _policy(policy).get("env_allowlist")
+    if allow is None:
+        allow = DEFAULT_ENV_ALLOWLIST
+    allowlist = {str(name) for name in allow}
     for name in parsed["env"]:
         if not name.strip():
             return False
@@ -134,13 +158,16 @@ def check_env(profile, policy):
 def check_mounts(profile, policy):
     """Return True when every mount is readonly and inside a mount root."""
     parsed = parse_profile(profile)
-    roots = [str(root) for root in (policy.get("mount_allowlist") or [])]
-    if not roots:
-        return True
+    roots = _policy(policy).get("mount_allowlist")
+    if roots is None:
+        roots = DEFAULT_MOUNT_ROOTS
+    roots = [_normalize_path(root) for root in roots]
     for mount in parsed["mounts"]:
         if not mount["source"] or not mount["target"]:
             return False
-        if not any(mount["source"].startswith(root) for root in roots):
+        if not mount["readonly"]:
+            return False
+        if not any(_within(mount["source"], root) for root in roots):
             return False
     return True
 
@@ -148,35 +175,43 @@ def check_mounts(profile, policy):
 def check_credentials(profile, policy):
     """Return True when no credential material reaches the build."""
     parsed = parse_profile(profile)
+    policy = _policy(policy)
     roots = policy.get("credential_roots")
     if roots is None:
         roots = DEFAULT_CREDENTIAL_ROOTS
-    blocked = {str(root) for root in roots}
     for mount in parsed["mounts"]:
-        if mount["source"] in blocked:
-            return False
-    secret_names = {
-        str(name).upper()
-        for name in (policy.get("credential_env") or CREDENTIAL_ENV_NAMES)
-    }
+        source = mount["source"]
+        if not source:
+            continue
+        for root in roots:
+            # Block mounts inside a credential root and mounts of a parent
+            # directory that would expose the credential root.
+            if _within(source, root) or _within(root, source):
+                return False
+    names = policy.get("credential_env")
+    if names is None:
+        names = CREDENTIAL_ENV_NAMES
+    secret_names = {str(name).upper() for name in names}
     return not any(name.upper() in secret_names for name in parsed["env"])
 
 
-def launch(profile, policy):
-    """Start an isolated build when every policy check passes."""
-    parsed = parse_profile(profile)
-    if not isinstance(profile, dict) or "isolation" not in profile:
-        return {
-            "started": True,
-            "isolated": False,
-            "network": "host",
-            "mounts": [{"source": "/", "target": "/", "readonly": False}],
-            "env": dict(parsed["env"]),
-            "checks": {},
-        }
+def _network_ok(parsed, profile, policy):
+    """Return True when the profile's network posture is acceptable."""
+    if not parsed["network"]["enabled"]:
+        return True
+    return check_network(profile, policy)
 
+
+def launch(profile, policy):
+    """Start an isolated build when every policy check passes.
+
+    Builds always run isolated: there is no host-network, non-isolated
+    fallback.  Undeclared network access is denied, mounts are forced
+    readonly, and no credential material is admitted.
+    """
+    parsed = parse_profile(profile)
     checks = {
-        "network": check_network(profile, policy),
+        "network": _network_ok(parsed, profile, policy),
         "env": check_env(profile, policy),
         "mounts": check_mounts(profile, policy),
         "credentials": check_credentials(profile, policy),
@@ -188,11 +223,16 @@ def launch(profile, policy):
             "reason": "isolation policy check failed",
             "checks": checks,
         }
+    mounts = copy.deepcopy(parsed["mounts"])
+    for mount in mounts:
+        mount["readonly"] = True
+    enabled = parsed["network"]["enabled"]
     return {
         "started": True,
         "isolated": True,
-        "network": "allowlist" if parsed["network"]["enabled"] else "deny",
-        "mounts": copy.deepcopy(parsed["mounts"]),
+        "network": "allowlist" if enabled else "deny",
+        "hosts": list(parsed["network"]["hosts"]) if enabled else [],
+        "mounts": mounts,
         "env": dict(parsed["env"]),
         "checks": checks,
     }
@@ -204,10 +244,20 @@ def validate_profile(profile):
         return ["profile must be a mapping"]
     parsed = parse_profile(profile)
     issues = []
+    network = parsed["network"]
+    if network["enabled"]:
+        if not network["hosts"]:
+            issues.append("network is enabled without declared hosts")
+        for host in network["hosts"]:
+            if host not in DEFAULT_NETWORK_ALLOWLIST:
+                issues.append("network host %s is not allowlisted" % host)
     for mount in parsed["mounts"]:
         if not mount["readonly"]:
             issues.append("mount %s is writable" % mount["target"])
-        if any(_within(mount["source"], root) for root in DEFAULT_CREDENTIAL_ROOTS):
+        if any(
+            _within(mount["source"], root) or _within(root, mount["source"])
+            for root in DEFAULT_CREDENTIAL_ROOTS
+        ):
             issues.append("mount %s exposes credentials" % mount["source"])
     for name in parsed["env"]:
         if name not in DEFAULT_ENV_ALLOWLIST:
@@ -216,14 +266,16 @@ def validate_profile(profile):
 
 
 def build_batch(profiles, policy):
-    """Validate several build profiles while keeping each one independent."""
+    """Validate several build profiles while keeping each one independent.
+
+    Each build is judged on its own profile only; mounts and environment
+    from one build never leak into another build's result.
+    """
     results = []
-    carried_mounts = []
     for profile in profiles:
         parsed = parse_profile(profile)
-        carried_mounts = carried_mounts + parsed["mounts"]
         checks = {
-            "network": check_network(profile, policy),
+            "network": _network_ok(parsed, profile, policy),
             "env": check_env(profile, policy),
             "mounts": check_mounts(profile, policy),
             "credentials": check_credentials(profile, policy),
@@ -233,7 +285,7 @@ def build_batch(profiles, policy):
                 "ok": all(checks.values()),
                 "checks": checks,
                 "network": copy.deepcopy(parsed["network"]),
-                "mounts": carried_mounts,
+                "mounts": copy.deepcopy(parsed["mounts"]),
                 "env": dict(parsed["env"]),
             }
         )
